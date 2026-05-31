@@ -318,9 +318,9 @@ def main():
     compare = "--compare" in sys.argv
 
     # Deep CFR 超参（在 Leduc 上跑完约 2-3 分钟）
-    cfg = dict(n_outer=100, n_traverse=200, train_steps=400,
+    cfg = dict(n_outer=300, n_traverse=200, train_steps=400,
                batch_size=256, lr=1e-3, capacity=100_000,
-               snapshots=[5, 10, 20, 40, 60, 80, 100],
+               snapshots=[10, 30, 60, 100, 150, 200, 250, 300],
                warm_start=True)
     print(f"=== Deep CFR on Leduc ===")
     print(f"超参: {cfg}")
