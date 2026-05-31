@@ -228,18 +228,89 @@ def exploitability(node_map, root_factory):
 
 
 # ===========================================================================
-# 训练循环 + 在快照点记录 exploitability
+# External-Sampling MCCFR（阶梯 3）
 # ===========================================================================
-def train(root_factory, iterations, plus, snapshots):
+# 与 full-traversal CFR 的核心区别：
+#   - chance 节点：按概率【采样 1 个】结果（而不是枚举全部）
+#   - 对手决策点：按对手 sigma【采样 1 个】动作，顺手把对手 sigma 累进 strategy_sum
+#   - 更新者自己决策点：【全枚举】所有动作，算每个动作的反事实值，更新自己的遗憾
+# 关键性质：外部采样下，更新者的遗憾估计【天然无偏】，无需 importance weight。
+# 代价：每 iter 只摸到树的一条路径，估计带噪；但每 iter 便宜得多——这是用 wall-clock
+#       而非 iter count 才能看出来的优势。
+# ---------------------------------------------------------------------------
+def _sample(probs, rng):
+    """手写 inverse-CDF；小数组上比 rng.choice(p=...) 快约 15x。"""
+    r = rng.random()
+    c = 0.0
+    for i, p in enumerate(probs):
+        c += p
+        if r < c:
+            return i
+    return len(probs) - 1
+
+
+def es_mccfr(state, sample_player, t, plus, node_map, rng):
+    """对玩家 sample_player 做一次外部采样遍历，返回他在本路径上的收益。"""
+    if state.is_terminal():
+        return state.returns()[sample_player]
+
+    if state.is_chance():
+        outcomes = state.chance_outcomes()
+        idx = _sample([p for _, p in outcomes], rng)
+        return es_mccfr(state.child(outcomes[idx][0]), sample_player, t, plus, node_map, rng)
+
+    player = state.current_player()
+    legal = state.legal_actions()
+    n = len(legal)
+    key = state.information_state(player)
+    node = node_map.get(key)
+    if node is None:
+        node = Node(n)
+        node_map[key] = node
+    sigma = node.regret_matching()
+
+    if player == sample_player:
+        # 全枚举更新者自己的动作
+        utils = np.zeros(n)
+        for i, a in enumerate(legal):
+            utils[i] = es_mccfr(state.child(a), sample_player, t, plus, node_map, rng)
+        node_util = float(sigma @ utils)
+        for i in range(n):
+            r = utils[i] - node_util
+            if plus:
+                node.regret_sum[i] = max(node.regret_sum[i] + r, 0.0)
+            else:
+                node.regret_sum[i] += r
+        return node_util
+
+    # 对手：累计平均策略 + 采样 1 个动作
+    weight = float(t) if plus else 1.0
+    node.strategy_sum += weight * sigma
+    idx = _sample(sigma, rng)
+    return es_mccfr(state.child(legal[idx]), sample_player, t, plus, node_map, rng)
+
+
+# ===========================================================================
+# 训练循环（full / mccfr 统一接口；返回 [(iter, wall_sec, exploitability), ...]）
+# ===========================================================================
+def train(root_factory, iterations, plus, snapshots, algo="full", seed=0):
+    """algo ∈ {'full','mccfr'}。"""
     node_map = {}
     snap_set = set(snapshots)
     curve = []
     np_players = root_factory().NUM_PLAYERS
+    rng = np.random.default_rng(seed)
+    t_start = time.time()
     for t in range(1, iterations + 1):
-        reach = [1.0] * (np_players + 1)
-        cfr(root_factory(), reach, node_map, t, plus, np_players)
+        if algo == "full":
+            reach = [1.0] * (np_players + 1)
+            cfr(root_factory(), reach, node_map, t, plus, np_players)
+        else:
+            for sp in (0, 1):           # 交替更新两个玩家
+                es_mccfr(root_factory(), sp, t, plus, node_map, rng)
         if t in snap_set:
-            curve.append((t, exploitability(node_map, root_factory)))
+            wall = time.time() - t_start
+            curve.append((t, wall, exploitability(node_map, root_factory)))
     return node_map, curve
 
 
@@ -247,48 +318,93 @@ def train(root_factory, iterations, plus, snapshots):
 # 主程序
 # ===========================================================================
 GAMES = {
-    "kuhn":  dict(root=kuhn_root,  iters=2000, snaps=[10, 50, 200, 500, 1000, 2000],
-                  known_value=-1/18, value_label="-1/18"),
-    "leduc": dict(root=leduc_root, iters=800,  snaps=[10, 50, 100, 200, 400, 800],
-                  known_value=None,  value_label="文献参考 ≈ -0.085"),
+    "kuhn":  dict(root=kuhn_root,  known_value=-1/18, value_label="-1/18",
+                  full_iters=2000,  full_snaps=[10, 50, 200, 500, 1000, 2000],
+                  mccfr_iters=30000, mccfr_snaps=[100, 500, 2000, 10000, 30000]),
+    "leduc": dict(root=leduc_root, known_value=None,  value_label="文献参考 ≈ -0.085",
+                  full_iters=800,   full_snaps=[50, 100, 200, 400, 800],
+                  mccfr_iters=30000, mccfr_snaps=[300, 1000, 3000, 10000, 30000]),
 }
+
+
+def _slope(curve):
+    """log-log 斜率（用 (iter, expl) 两端估计）。"""
+    (t1, _, v1), (t2, _, v2) = curve[0], curve[-1]
+    if v1 <= 0 or v2 <= 0:
+        return float("nan")
+    return (math.log(v1) - math.log(v2)) / (math.log(t2) - math.log(t1))
+
+
+def _print_curve(name, curve):
+    print(f"\n[{name}]   {'iter':>7} | {'wall(s)':>8} | {'expl':>10}")
+    for t, w, e in curve:
+        print(f"{'':>{len(name)+3}}  {t:>7} | {w:>8.2f} | {e:>10.6f}")
+    print(f"   log-log 斜率(iter→expl)≈ {_slope(curve):.2f}")
+
+
+def _interp_expl_at_wall(curve, target_wall):
+    """在 (wall, expl) 曲线上做 log-log 线性插值；target_wall 越界用最近端点。"""
+    pts = [(w, e) for _, w, e in curve if e > 0]
+    if not pts:
+        return float("nan")
+    if target_wall <= pts[0][0]:
+        return pts[0][1]
+    if target_wall >= pts[-1][0]:
+        return pts[-1][1]
+    for (w0, e0), (w1, e1) in zip(pts, pts[1:]):
+        if w0 <= target_wall <= w1:
+            a = (math.log(target_wall) - math.log(w0)) / (math.log(w1) - math.log(w0))
+            return math.exp(math.log(e0) + a * (math.log(e1) - math.log(e0)))
+    return float("nan")
 
 
 def main():
     game = sys.argv[1] if len(sys.argv) > 1 else "kuhn"
+    algo = sys.argv[2] if len(sys.argv) > 2 else "both"
     if game not in GAMES:
         print(f"未知博弈: {game}；可选: {list(GAMES)}")
         return 1
+    if algo not in ("full", "mccfr", "both"):
+        print(f"未知算法: {algo}；可选: full / mccfr / both")
+        return 1
     cfg = GAMES[game]
-    root, iters, snaps = cfg["root"], cfg["iters"], cfg["snaps"]
+    root = cfg["root"]
 
-    print(f"=== 博弈: {game}  迭代: {iters}  快照: {snaps} ===")
+    print(f"=== 博弈: {game}  算法: {algo} ===")
 
-    t0 = time.time()
-    nm_v, curve_v = train(root, iters, plus=False, snapshots=snaps)
-    t1 = time.time()
-    nm_p, curve_p = train(root, iters, plus=True, snapshots=snaps)
-    t2 = time.time()
-    print(f"训练耗时: vanilla {t1-t0:.1f}s   CFR+ {t2-t1:.1f}s")
-    print(f"信息集数: vanilla {len(nm_v)}   CFR+ {len(nm_p)}")
+    full_curve = mccfr_curve = None
+    nm_full = nm_mccfr = None
 
-    # --- exploitability 对照 ---
-    print(f"\n{'iter':>6} | {'vanilla expl':>14} | {'CFR+ expl':>14} | {'CFR+ 优势':>10}")
-    print("-" * 60)
-    for (t, ev_v), (_, ev_p) in zip(curve_v, curve_p):
-        ratio = ev_v / ev_p if ev_p > 0 else float("inf")
-        print(f"{t:>6} | {ev_v:>14.6f} | {ev_p:>14.6f} | {ratio:>8.2f}x")
+    if algo in ("full", "both"):
+        nm_full, full_curve = train(root, cfg["full_iters"], plus=True,
+                                    snapshots=cfg["full_snaps"], algo="full")
+        _print_curve("full CFR+", full_curve)
+        print(f"  信息集数: {len(nm_full)}")
 
-    def slope(curve):
-        (t1, v1), (t2, v2) = curve[0], curve[-1]
-        if v1 <= 0 or v2 <= 0:
-            return float("nan")
-        return (math.log(v1) - math.log(v2)) / (math.log(t2) - math.log(t1))
-    print(f"\nlog-log 斜率（理论下界 ≈ 0.5）："
-          f" vanilla≈{slope(curve_v):.2f}   CFR+≈{slope(curve_p):.2f}")
+    if algo in ("mccfr", "both"):
+        nm_mccfr, mccfr_curve = train(root, cfg["mccfr_iters"], plus=True,
+                                      snapshots=cfg["mccfr_snaps"], algo="mccfr", seed=0)
+        _print_curve("ES-MCCFR+", mccfr_curve)
+        print(f"  信息集数: {len(nm_mccfr)}")
 
-    # --- 精确博弈价值 ---
-    for name, nm in (("vanilla", nm_v), ("CFR+", nm_p)):
+    # --- wall-clock 对照（阶梯 3 的真正卖点）---
+    if algo == "both":
+        # 在两个算法都跑过的 wall-clock 区间挑几个点对比
+        max_overlap = min(full_curve[-1][1], mccfr_curve[-1][1])
+        targets = [w for w in (0.5, 1.0, 2.0, 5.0, 10.0, 20.0) if w <= max_overlap]
+        print(f"\n=== wall-clock 对照 (相同墙钟下 expl 谁更低) ===")
+        print(f"{'wall(s)':>8} | {'full CFR+ expl':>16} | {'MCCFR+ expl':>14} | {'MCCFR 优势':>10}")
+        print("-" * 64)
+        for w in targets:
+            ef = _interp_expl_at_wall(full_curve, w)
+            em = _interp_expl_at_wall(mccfr_curve, w)
+            ratio = ef / em if em > 0 else float('inf')
+            print(f"{w:>8.1f} | {ef:>16.6f} | {em:>14.6f} | {ratio:>8.2f}x")
+
+    # --- 精确博弈价值（用末尾的节点表）---
+    for name, nm in (("full CFR+", nm_full), ("ES-MCCFR+", nm_mccfr)):
+        if nm is None:
+            continue
         gv = profile_value(nm, root)
         if cfg["known_value"] is not None:
             err = abs(gv - cfg["known_value"])
@@ -299,27 +415,6 @@ def main():
         else:
             print(f"[{name}] P0 博弈价值 = {gv:.4f}  ({cfg['value_label']})")
 
-    # --- Leduc 时打印若干典型 infoset ---
-    if game == "leduc":
-        keys = sorted(nm_p.keys())
-        # 取几个有代表性的：根、各私牌的开局、面对加注
-        showcases = [k for k in keys if k.endswith('|/')][:3]   # 开局首决策
-        showcases += [k for k in keys if 'r/' in k and k.count('|') == 2][:3]
-        showcases += [k for k in keys if '/r' in k][:3]
-        showcases = list(dict.fromkeys(showcases))   # 去重保序
-        print("\n[CFR+ Leduc 部分平均策略]")
-        for k in showcases:
-            avg = nm_p[k].average_strategy()
-            legal = None  # 无法从 key 反查 legal，但我们知道动作顺序由 LeducState 决定
-            print(f"  {k:<22}  -> {np.round(avg, 3)}")
-
-    if game == "kuhn":
-        print("\n[CFR+ Kuhn 最终平均策略]")
-        print(f"{'infoset':<10}{'pass':>8}{'bet':>8}")
-        print("-" * 26)
-        for k in sorted(nm_p.keys(), key=lambda x: (len(x), x)):
-            avg = nm_p[k].average_strategy()
-            print(f"{k:<10}{avg[0]:>8.3f}{avg[1]:>8.3f}")
     return 0
 
 
