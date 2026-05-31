@@ -29,10 +29,22 @@ ROADMAP §3 实战路径 Phase 1: 2P 短码 NLHE push/fold (heads-up).
   - 公开 Nash push/fold chart 在 10bb 上: SB push ~58% 范围, BB call ~30% 范围.
   - AA 必 push 必 call, 72o 必不 push 必不 call. 这两条是 sanity floor.
 
+已知近似导致的偏差 (与公开 Nash 表比, 我们偏紧 1-3%):
+  实测把 Monte Carlo 从 200 samples 提到 1000 samples (5x 时间), 聚合 push/call %
+  几乎不变 (差异 < 1%). 说明【蒙特卡洛噪声不是瓶颈】. 偏差真正来自:
+    (1) 联合分布近似: P(h0, h1) = P(h0) × P(h1), 忽略卡片移除相关性
+        (AA vs AA 在真实分布里权重比独立模型低).
+    (2) 单代表 combo: 每个 hand class 只用 1 个 (cards0, cards1) 实例算 equity,
+        没对 4 种花色情形平均.
+    (3) 公开 Nash 表多用 ICM 校正 (SnG 场景), 我们是 chip-EV.
+  要消除这 1-3% 偏紧, 需要 (1)+(2) 的精确联合 + per-combo equity, 这是 Phase 2
+  postflop solver 必须的工程. 本 Phase 1 用更糙的近似已经能跑出对的趋势.
+
 跑法:
     python push_fold.py                     # 默认 10bb
     python push_fold.py --stack 15
-    # 首次运行 ~5 min 算 equity 表, 缓存到 equity_table_N{n_samples}.pkl
+    python push_fold.py --sweep             # stack 扫描 5-20bb
+    # 首次运行 ~2.5 min 算 equity 表 (200 samples), 缓存到 equity_table_N200.pkl
 """
 
 import sys
