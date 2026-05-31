@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 .claude/
+# Phase 1 equity table cache (按需重新生成, ~2.5 min)
+equity_table_N*.pkl
