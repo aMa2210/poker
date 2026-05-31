@@ -244,13 +244,14 @@ def train_advantage_net(net, buffer, n_steps, batch_size, lr, rng):
 # 主训练循环
 # =====================================================================
 def deep_cfr(root_fn, n_outer, n_traverse, train_steps, batch_size, lr,
-             capacity, snapshots, seed=0, verbose=True):
+             capacity, snapshots, seed=0, verbose=True, warm_start=False):
+    """warm_start=True: 不每外环重新初始化 V (反 Brown 2019 默认,但小博弈数据稀时常更稳)。"""
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)
 
     infoset_meta = enumerate_infosets_by_player(root_fn)
     if verbose:
-        print(f"枚举完毕: P0 {len(infoset_meta[0])} infoset, P1 {len(infoset_meta[1])} infoset")
+        print(f"枚举完毕: P0 {len(infoset_meta[0])} infoset, P1 {len(infoset_meta[1])} infoset, warm_start={warm_start}")
 
     V_nets = [AdvantageNet() for _ in range(2)]
     adv_bufs = [ReservoirBuffer(capacity, np.random.default_rng(seed + 1 + p)) for p in range(2)]
@@ -266,7 +267,8 @@ def deep_cfr(root_fn, n_outer, n_traverse, train_steps, batch_size, lr,
             for _ in range(n_traverse):
                 traverse(root_fn(), p, T, sigma_cache, infoset_meta,
                          adv_bufs, strat_table, rng)
-            V_nets[p] = AdvantageNet()        # 从 scratch
+            if not warm_start:
+                V_nets[p] = AdvantageNet()    # 从 scratch (Brown 2019 默认)
             train_advantage_net(V_nets[p], adv_bufs[p],
                                 train_steps, batch_size, lr, rng)
         if T in snap_set:
@@ -316,9 +318,10 @@ def main():
     compare = "--compare" in sys.argv
 
     # Deep CFR 超参（在 Leduc 上跑完约 2-3 分钟）
-    cfg = dict(n_outer=30, n_traverse=200, train_steps=500,
-               batch_size=128, lr=5e-3, capacity=40_000,
-               snapshots=[2, 5, 10, 15, 20, 25, 30])
+    cfg = dict(n_outer=100, n_traverse=200, train_steps=400,
+               batch_size=256, lr=1e-3, capacity=100_000,
+               snapshots=[5, 10, 20, 40, 60, 80, 100],
+               warm_start=True)
     print(f"=== Deep CFR on Leduc ===")
     print(f"超参: {cfg}")
 
