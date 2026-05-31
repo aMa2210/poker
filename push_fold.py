@@ -29,16 +29,22 @@ ROADMAP §3 实战路径 Phase 1: 2P 短码 NLHE push/fold (heads-up).
   - 公开 Nash push/fold chart 在 10bb 上: SB push ~58% 范围, BB call ~30% 范围.
   - AA 必 push 必 call, 72o 必不 push 必不 call. 这两条是 sanity floor.
 
-已知近似导致的偏差 (与公开 Nash 表比, 我们偏紧 1-3%):
-  实测把 Monte Carlo 从 200 samples 提到 1000 samples (5x 时间), 聚合 push/call %
-  几乎不变 (差异 < 1%). 说明【蒙特卡洛噪声不是瓶颈】. 偏差真正来自:
-    (1) 联合分布近似: P(h0, h1) = P(h0) × P(h1), 忽略卡片移除相关性
-        (AA vs AA 在真实分布里权重比独立模型低).
-    (2) 单代表 combo: 每个 hand class 只用 1 个 (cards0, cards1) 实例算 equity,
-        没对 4 种花色情形平均.
-    (3) 公开 Nash 表多用 ICM 校正 (SnG 场景), 我们是 chip-EV.
-  要消除这 1-3% 偏紧, 需要 (1)+(2) 的精确联合 + per-combo equity, 这是 Phase 2
-  postflop solver 必须的工程. 本 Phase 1 用更糙的近似已经能跑出对的趋势.
+两次精度实验的实测发现 (重要, 修正之前的错误归因):
+
+  实验 1: 200 vs 1000 Monte Carlo samples
+    聚合 push/call% 差异 < 1%. → 蒙特卡洛噪声不是瓶颈.
+
+  实验 2: 独立联合分布 P(h0)P(h1) vs 精确联合分布 (含卡片移除)
+    精确版 0.1 秒预算之内算出. 聚合差异:
+      SB push%: ±0.0 ~ -0.8%  (基本不动)
+      BB call%: +0.4 ~ +0.8%  (略放宽)
+      P0 EV:    +0.01 ~ +0.02 bb  (系统性 SB 微利)
+    → 独立近似的偏差小, 不是数 %, 是数 ‰.
+
+  结论: 我们的 push/fold solver 跟公开 Nash 表的剩余微小差距 (如果有) 主要来自:
+    (a) 单代表 combo 的 equity 没对 4 种花色平均 (~0.5% 量级估计).
+    (b) 公开 Nash 表的版本差异 (ICM vs chip-EV, 不同 author 表也有 1-2% 差).
+  之前 commit log 把"偏紧 1-3%"归因到 (1)/(2) 不全对, 实测 (1) 占大头中的小头.
 
 跑法:
     python push_fold.py                     # 默认 10bb
@@ -103,6 +109,44 @@ def _init_classes():
 _init_classes()
 assert len(HAND_CLASS_NAMES) == 169, len(HAND_CLASS_NAMES)
 assert sum(HAND_CLASS_COMBOS.values()) == 1326
+
+
+def class_combos(name):
+    """枚举一个 hand class 的所有 (card0, card1) combo (具体花色)."""
+    if len(name) == 2:                                # pair
+        r = RANKS.index(name[0])
+        return [(card(r, s0), card(r, s1))
+                for s0 in range(4) for s1 in range(s0 + 1, 4)]
+    r1 = RANKS.index(name[0])
+    r2 = RANKS.index(name[1])
+    if name[2] == 's':                                 # suited: 同花
+        return [(card(r1, s), card(r2, s)) for s in range(4)]
+    # offsuit
+    return [(card(r1, s1), card(r2, s2))
+            for s1 in range(4) for s2 in range(4) if s1 != s2]
+
+
+def compute_exact_joint_weights():
+    """精确联合分布 P[i, j] = (h0=class_i, h1=class_j) 的合法 (combo0, combo1) 配对数
+       / 1326 × 1225 = 1,624,350. 取代独立近似 P(h0)P(h1).
+
+       影响最大的修正: 同 rank 的 class 对 (AA vs AA, AA vs Ax, etc.) 在真实分布里
+       概率比独立模型低 (because 卡片移除限制), 现在被正确削权.
+    """
+    n = 169
+    counts = np.zeros((n, n), dtype=np.int64)
+    cached = [class_combos(h) for h in HAND_CLASS_NAMES]
+    for i, c0_list in enumerate(cached):
+        for j, c1_list in enumerate(cached):
+            cnt = 0
+            for a, b in c0_list:
+                for c, d in c1_list:
+                    if a != c and a != d and b != c and b != d:
+                        cnt += 1
+            counts[i, j] = cnt
+    total = int(counts.sum())
+    assert total == 1326 * 1225, f"counts sum {total} != {1326*1225}"
+    return counts.astype(np.float64) / total
 
 
 # ===========================================================================
@@ -273,19 +317,26 @@ def compute_equity_table(n_samples=200, cache_file=None):
 # ===========================================================================
 # 向量化 CFR+ for push/fold
 # ===========================================================================
-def solve_push_fold(equity_table, stack_bb, iterations=2000):
+def solve_push_fold(equity_table, stack_bb, iterations=2000, joint_weights=None):
     """返回 (avg_SB, avg_BB), 都是 (169, 2) 数组:
        avg_SB[i, 0] = SB 拿 hand class i 时的 push 概率
        avg_BB[i, 0] = BB 拿 hand class i 时面对 push 的 call 概率
+
+       joint_weights:
+         None -> 独立近似 P(h0, h1) = P(h0) * P(h1) (忽略卡片移除).
+         给定 (169, 169) 矩阵 -> 用作精确联合分布. 见 compute_exact_joint_weights().
     """
     n = 169
     classes = HAND_CLASS_NAMES
     S = float(stack_bb)
 
-    # 独立联合分布 P(h0, h1) = P(h0) * P(h1)
-    combos = np.array([HAND_CLASS_COMBOS[h] for h in classes], dtype=np.float64)
-    p_marg = combos / 1326.0
-    P = np.outer(p_marg, p_marg)                # (169, 169)
+    if joint_weights is None:
+        # 独立联合分布 P(h0, h1) = P(h0) * P(h1) - 忽略卡片移除
+        combos = np.array([HAND_CLASS_COMBOS[h] for h in classes], dtype=np.float64)
+        p_marg = combos / 1326.0
+        P = np.outer(p_marg, p_marg)            # (169, 169)
+    else:
+        P = joint_weights
 
     # equity 矩阵 (h0, h1) → P0 胜率
     E = np.full((n, n), 0.5)
@@ -395,33 +446,44 @@ def P_h0_from_P(P):
 # 扩展实验: stack 扫描——看 Nash push / call 范围随筹码深度的变化
 # ===========================================================================
 def run_sweep(eq, stacks, iters=2000):
-    """对一组 stack size 各跑一次 CFR+, 汇总 Nash 范围与关键手牌的频率变化."""
+    """对一组 stack size 各跑一次 CFR+, 同时用【独立近似】和【精确联合分布】对比."""
     n = 169
     combos = np.array([HAND_CLASS_COMBOS[h] for h in HAND_CLASS_NAMES], dtype=np.float64)
-    p_marg = combos / 1326.0
-    P = np.outer(p_marg, p_marg)
+    P_indep = np.outer(combos / 1326.0, combos / 1326.0)
+    print(f"\n  precomputing exact joint weights ...")
+    t0 = time.time()
+    P_exact = compute_exact_joint_weights()
+    print(f"    done in {time.time()-t0:.1f}s")
+
     E = np.full((n, n), 0.5)
     for i, h0 in enumerate(HAND_CLASS_NAMES):
         for j, h1 in enumerate(HAND_CLASS_NAMES):
             if (h0, h1) in eq:
                 E[i, j] = eq[(h0, h1)]
 
-    print(f"\n=== Stack 扫描 ({len(stacks)} 个筹码深度, CFR+ {iters} iter 每个) ===\n")
-    print(f"  {'stack(bb)':>10}{'SB push %':>11}{'BB call %':>11}"
-          f"{'P0 EV(bb)':>13}{'expl(bb)':>10}{'wall(s)':>10}")
-    print(f"  {'-'*10}{'-'*11}{'-'*11}{'-'*13}{'-'*10}{'-'*10}")
+    print(f"\n=== Stack 扫描 ({len(stacks)} 个筹码深度, CFR+ {iters} iter, 两种联合分布对比) ===\n")
+    print(f"  {'stack':>6}  "
+          f"{'indep SB%':>10}{'exact SB%':>10}{'ΔSB':>7}  "
+          f"{'indep BB%':>10}{'exact BB%':>10}{'ΔBB':>7}  "
+          f"{'indep EV':>10}{'exact EV':>10}")
+    print("  " + "-" * 100)
 
     strategies = []
     for s in stacks:
-        t0 = time.time()
-        avg_SB, avg_BB = solve_push_fold(eq, s, iters)
-        dt = time.time() - t0
-        sb_pct = float((avg_SB[:, 0] * combos).sum() / 1326 * 100)
-        bb_pct = float((avg_BB[:, 0] * combos).sum() / 1326 * 100)
-        p0_val, expl = evaluate_strategies(avg_SB, avg_BB, E, P, s)
-        print(f"  {s:>10.1f}{sb_pct:>11.1f}{bb_pct:>11.1f}"
-              f"{p0_val:>+13.4f}{expl:>10.5f}{dt:>10.2f}")
-        strategies.append((s, avg_SB, avg_BB))
+        avg_SB_i, avg_BB_i = solve_push_fold(eq, s, iters)
+        avg_SB_e, avg_BB_e = solve_push_fold(eq, s, iters, joint_weights=P_exact)
+        sb_i = float((avg_SB_i[:, 0] * combos).sum() / 1326 * 100)
+        sb_e = float((avg_SB_e[:, 0] * combos).sum() / 1326 * 100)
+        bb_i = float((avg_BB_i[:, 0] * combos).sum() / 1326 * 100)
+        bb_e = float((avg_BB_e[:, 0] * combos).sum() / 1326 * 100)
+        ev_i, _ = evaluate_strategies(avg_SB_i, avg_BB_i, E, P_indep, s)
+        ev_e, _ = evaluate_strategies(avg_SB_e, avg_BB_e, E, P_exact, s)
+        print(f"  {s:>6.1f}  "
+              f"{sb_i:>10.1f}{sb_e:>10.1f}{sb_e-sb_i:>+7.1f}  "
+              f"{bb_i:>10.1f}{bb_e:>10.1f}{bb_e-bb_i:>+7.1f}  "
+              f"{ev_i:>+10.4f}{ev_e:>+10.4f}")
+        # exact 版本用于后续 hand-level chart
+        strategies.append((s, avg_SB_e, avg_BB_e))
 
     # 关键边界手牌的频率随 stack 变化
     n2i = {h: i for i, h in enumerate(HAND_CLASS_NAMES)}
