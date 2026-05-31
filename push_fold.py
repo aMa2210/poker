@@ -380,6 +380,81 @@ def P_h0_from_P(P):
 
 
 # ===========================================================================
+# 扩展实验: stack 扫描——看 Nash push / call 范围随筹码深度的变化
+# ===========================================================================
+def run_sweep(eq, stacks, iters=2000):
+    """对一组 stack size 各跑一次 CFR+, 汇总 Nash 范围与关键手牌的频率变化."""
+    n = 169
+    combos = np.array([HAND_CLASS_COMBOS[h] for h in HAND_CLASS_NAMES], dtype=np.float64)
+    p_marg = combos / 1326.0
+    P = np.outer(p_marg, p_marg)
+    E = np.full((n, n), 0.5)
+    for i, h0 in enumerate(HAND_CLASS_NAMES):
+        for j, h1 in enumerate(HAND_CLASS_NAMES):
+            if (h0, h1) in eq:
+                E[i, j] = eq[(h0, h1)]
+
+    print(f"\n=== Stack 扫描 ({len(stacks)} 个筹码深度, CFR+ {iters} iter 每个) ===\n")
+    print(f"  {'stack(bb)':>10}{'SB push %':>11}{'BB call %':>11}"
+          f"{'P0 EV(bb)':>13}{'expl(bb)':>10}{'wall(s)':>10}")
+    print(f"  {'-'*10}{'-'*11}{'-'*11}{'-'*13}{'-'*10}{'-'*10}")
+
+    strategies = []
+    for s in stacks:
+        t0 = time.time()
+        avg_SB, avg_BB = solve_push_fold(eq, s, iters)
+        dt = time.time() - t0
+        sb_pct = float((avg_SB[:, 0] * combos).sum() / 1326 * 100)
+        bb_pct = float((avg_BB[:, 0] * combos).sum() / 1326 * 100)
+        p0_val, expl = evaluate_strategies(avg_SB, avg_BB, E, P, s)
+        print(f"  {s:>10.1f}{sb_pct:>11.1f}{bb_pct:>11.1f}"
+              f"{p0_val:>+13.4f}{expl:>10.5f}{dt:>10.2f}")
+        strategies.append((s, avg_SB, avg_BB))
+
+    # 关键边界手牌的频率随 stack 变化
+    n2i = {h: i for i, h in enumerate(HAND_CLASS_NAMES)}
+
+    sb_marginal = ['AA', 'TT', '66', '22',
+                   'AKo', 'A8o', 'A5o', 'A2o',
+                   'KQs', 'KJo', 'K9o', 'K5o',
+                   'QJo', 'Q9o', 'T9s', '76s', 'J5o', '54s']
+    bb_marginal = ['AA', 'JJ', '88', '55', '22',
+                   'AKo', 'AJo', 'A8o', 'A5o', 'A2o', 'A2s',
+                   'KQo', 'KJo', 'K9o',
+                   'QJs', 'QJo', 'JTs', 'T9s']
+
+    print(f"\n  SB push 频率 (1.00=必 push, 0.00=必 fold):")
+    print(f"  {'hand':<6}  " + "".join(f"{s:>8.1f}" for s in stacks))
+    for h in sb_marginal:
+        i = n2i[h]
+        vals = "".join(f"{st[1][i, 0]:>8.2f}" for st in strategies)
+        print(f"  {h:<6}  {vals}")
+
+    print(f"\n  BB call 频率 (面对 push, 1.00=必 call, 0.00=必 fold):")
+    print(f"  {'hand':<6}  " + "".join(f"{s:>8.1f}" for s in stacks))
+    for h in bb_marginal:
+        i = n2i[h]
+        vals = "".join(f"{st[2][i, 0]:>8.2f}" for st in strategies)
+        print(f"  {h:<6}  {vals}")
+
+    # 趋势解读
+    sb_pcts = [float((avg_SB[:, 0] * combos).sum() / 1326 * 100)
+               for _, avg_SB, _ in strategies]
+    bb_pcts = [float((avg_BB[:, 0] * combos).sum() / 1326 * 100)
+               for _, _, avg_BB in strategies]
+
+    print(f"\n  趋势:")
+    print(f"    SB push% 随 stack 变化: {stacks[0]}bb→{sb_pcts[0]:.0f}%  "
+          f"...  {stacks[-1]}bb→{sb_pcts[-1]:.0f}%   "
+          f"(stack 越深 SB 越紧)")
+    print(f"    BB call% 随 stack 变化: {stacks[0]}bb→{bb_pcts[0]:.0f}%  "
+          f"...  {stacks[-1]}bb→{bb_pcts[-1]:.0f}%   "
+          f"(stack 越深 BB 越紧)")
+    print(f"    这符合直觉: 短码下'反正都得 all-in', 双方倾向于宽; "
+          f"深码下 push/fold 不再是最优博弈形式, 实战会改用小注 raise.")
+
+
+# ===========================================================================
 # 13×13 chart 打印
 # ===========================================================================
 def print_chart(strategy, action_idx, title):
@@ -422,6 +497,8 @@ def main():
     parser.add_argument('--iters', type=int, default=2000)
     parser.add_argument('--samples', type=int, default=200,
                         help='Monte Carlo boards per (h0, h1) equity')
+    parser.add_argument('--sweep', action='store_true',
+                        help='扫描多个 stack size, 输出对比表 (跳过 chart)')
     args = parser.parse_args()
 
     print(f"=== Phase 1: HU NLHE push/fold  S={args.stack}bb  CFR+ {args.iters} iters ===\n")
@@ -430,6 +507,10 @@ def main():
     print("[1/3] equity table")
     eq = compute_equity_table(n_samples=args.samples)
     print(f"  {len(eq)} entries\n")
+
+    if args.sweep:
+        run_sweep(eq, stacks=[5.0, 7.5, 10.0, 12.5, 15.0, 20.0], iters=args.iters)
+        return
 
     # spot checks
     print("  sanity 检查 (P0 胜率):")
